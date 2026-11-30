@@ -4,6 +4,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
+from openai import OpenAI
 
 load_dotenv()
 
@@ -11,23 +12,32 @@ LOCAL_MODELS = ["llama3.2:1b", "qwen2.5:1.5b"]
 CLOUD_PRESETS = {
     "Groq (Free tier available)": {
         "base_url": "https://api.groq.com/openai/v1",
-        "default_model": "llama-3.3-70b-versatile",
+        "default_model": "llama-3.1-8b-instant",
+        "suggested_models": [
+            "llama-3.1-8b-instant",
+            "llama-3.3-70b-versatile",
+            "openai/gpt-oss-20b",
+        ],
     },
     "OpenAI": {
         "base_url": "https://api.openai.com/v1",
         "default_model": "gpt-4o-mini",
+        "suggested_models": ["gpt-4o-mini", "gpt-4o"],
     },
     "OpenRouter": {
         "base_url": "https://openrouter.ai/api/v1",
         "default_model": "meta-llama/llama-3.1-8b-instruct:free",
+        "suggested_models": ["meta-llama/llama-3.1-8b-instruct:free"],
     },
     "Google Gemini (OpenAI endpoint)": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "default_model": "gemini-2.0-flash",
+        "suggested_models": ["gemini-2.0-flash", "gemini-2.5-flash"],
     },
     "Custom OpenAI-Compatible": {
         "base_url": "",
         "default_model": "",
+        "suggested_models": [],
     },
 }
 
@@ -44,6 +54,14 @@ def get_setting(key: str, default: str = "") -> str:
     except Exception:
         pass
     return default
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_cloud_models(api_key: str, base_url: str) -> list[str]:
+    """Query the OpenAI-compatible /models endpoint for models accessible to this key."""
+    client = OpenAI(api_key=api_key, base_url=base_url or None)
+    models = sorted(m.id for m in client.models.list().data if getattr(m, "id", None))
+    return models
 
 
 def load_answer(
@@ -108,13 +126,12 @@ with st.sidebar:
     else:
         preset_name = st.selectbox("Cloud Provider Preset", list(CLOUD_PRESETS.keys()))
         preset = CLOUD_PRESETS[preset_name]
+
+        configured_base_url = get_setting("OPENAI_BASE_URL", "")
         base_url = st.text_input(
             "API Base URL",
-            value=get_setting("OPENAI_BASE_URL", preset["base_url"]),
-        )
-        model_name = st.text_input(
-            "Model Name",
-            value=get_setting("CLOUD_MODEL", preset["default_model"]),
+            value=configured_base_url or preset["base_url"],
+            key=f"base_url_{preset_name}",
         )
         api_key = st.text_input(
             "API Key",
@@ -122,6 +139,42 @@ with st.sidebar:
             type="password",
             help="Loaded automatically if set in .env or Streamlit Secrets.",
         )
+
+        available_models = list(preset["suggested_models"])
+        if api_key.strip():
+            try:
+                live_models = fetch_cloud_models(api_key.strip(), base_url.strip())
+                if live_models:
+                    available_models = live_models
+            except Exception:
+                pass
+
+        configured_model = get_setting("CLOUD_MODEL", "")
+        default_cloud_model = configured_model or preset["default_model"]
+        if available_models:
+            default_idx = (
+                available_models.index(default_cloud_model)
+                if default_cloud_model in available_models
+                else 0
+            )
+            selected_cloud_model = st.selectbox(
+                "Model",
+                available_models,
+                index=default_idx,
+                key=f"cloud_select_{preset_name}",
+            )
+            custom_cloud_model = st.text_input(
+                "Or custom model ID",
+                value="",
+                key=f"cloud_custom_{preset_name}",
+            )
+            model_name = custom_cloud_model.strip() or selected_cloud_model
+        else:
+            model_name = st.text_input(
+                "Model Name",
+                value=default_cloud_model,
+                key=f"cloud_model_{preset_name}",
+            )
 
     temperature = st.slider(
         "Temperature",
@@ -163,4 +216,10 @@ if submit:
                     "Note: localhost Ollama only works on your local machine. "
                     "On Streamlit Community Cloud, switch Provider to 'Cloud API (OpenAI-Compatible)' "
                     "or point Ollama Base URL to a publicly reachable Ollama server."
+                )
+            elif "404" in str(exc) or "does not exist" in str(exc).lower():
+                st.info(
+                    "This model ID was not found or is not enabled for your API key. "
+                    "Try selecting another model from the Model dropdown in the sidebar "
+                    "(for Groq, e.g. llama-3.1-8b-instant), or check your provider's Limits/Models page."
                 )
